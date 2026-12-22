@@ -1,0 +1,118 @@
+name: Package plugin
+
+on:
+  push:
+    branches: [main, 'feature/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      # Optional signing key (base64 seed from `openidea-plugin keygen`).
+      # Without it the package is built unsigned.
+      OPENIDEA_SIGNING_KEY: ${{ secrets.OPENIDEA_SIGNING_KEY }}
+      OPENIDEA_PUBLISHER: ${{ secrets.OPENIDEA_PUBLISHER }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target\ncore -> target"
+
+      - name: Test core
+        run: cargo test --locked --manifest-path core/Cargo.toml
+
+      - name: Download openidea-plugin CLI
+        run: |
+          set -euo pipefail
+          tag="$(sed -n 's/.*openidea-plugin = {.*tag = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$tag" ]; then
+            echo "::error::could not read openidea-plugin tag from Cargo.toml"
+            exit 1
+          fi
+          echo "Using openidea-plugin from $tag"
+          curl -fsSL -o "$RUNNER_TEMP/openidea-plugin.gz" \
+            "https://github.com/l0ng-ai/openidea/releases/download/${tag}/openidea-plugin-linux-x86_64.gz"
+          gunzip -f "$RUNNER_TEMP/openidea-plugin.gz"
+          chmod +x "$RUNNER_TEMP/openidea-plugin"
+          "$RUNNER_TEMP/openidea-plugin" --version
+
+      - name: Build wasm
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target wasm32-wasip2
+          mkdir -p dist
+          cp target/wasm32-wasip2/release/openidea_plugin_lidengyin_apifox_sync.wasm dist/plugin.wasm
+
+      - name: Check manifest and component
+        run: |
+          "$RUNNER_TEMP/openidea-plugin" check .
+
+      - name: Pack .oiplugin
+        id: pack
+        run: |
+          set -euo pipefail
+          id="$(sed -n 's/^id = "\([^"]*\)".*/\1/p' plugin.toml | head -n1)"
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' plugin.toml | head -n1)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          pkg="dist/${id}-${version}.oiplugin"
+
+          pack_args=()
+          if [ -n "${OPENIDEA_SIGNING_KEY:-}" ]; then
+            key="$RUNNER_TEMP/openidea-signing.key"
+            printf '%s' "$OPENIDEA_SIGNING_KEY" | tr -d '\r\n' > "$key"
+            chmod 600 "$key"
+            pack_args=(--key "$key" --publisher "${OPENIDEA_PUBLISHER:-lidengyin}")
+            echo "Signing package as ${OPENIDEA_PUBLISHER:-lidengyin}"
+          else
+            echo "OPENIDEA_SIGNING_KEY secret not set; building an unsigned package"
+          fi
+
+          "$RUNNER_TEMP/openidea-plugin" pack . "${pack_args[@]}" --out "$pkg"
+          "$RUNNER_TEMP/openidea-plugin" check "$pkg"
+          (cd dist && sha256sum "$(basename "$pkg")" > "$(basename "$pkg").sha256")
+          cat "dist/$(basename "$pkg").sha256"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apifox-sync-${{ steps.pack.outputs.version }}
+          path: |
+            dist/*.oiplugin
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.pack.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG does not match plugin.toml version v$VERSION"
+            exit 1
+          fi
+          files=(dist/*.oiplugin dist/*.sha256)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --title "$TAG — Apifox Sync" --generate-notes
+          fi
