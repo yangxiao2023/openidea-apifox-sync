@@ -17,6 +17,7 @@ pub mod postman;
 pub mod yaml;
 pub mod rules;
 pub mod spring;
+pub mod sync_cli;
 
 use model::ApiDoc;
 
@@ -315,7 +316,7 @@ fn parse_reachable(files: &[(String, String)]) -> (Vec<java::JavaFile>, Vec<usiz
     (ordered, origins)
 }
 
-fn is_endpoint_source(text: &str) -> bool {
+pub fn is_endpoint_source(text: &str) -> bool {
     const MARKS: &[&str] = &[
         "@RestController",
         "@Controller",

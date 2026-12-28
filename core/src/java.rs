@@ -530,17 +530,81 @@ fn parse_scope(sc: &mut Scanner, end: usize) -> Members {
 }
 
 fn type_decl(text: &str) -> Option<(&'static str, String)> {
-    let words: Vec<&str> = text.split(|c: char| !is_ident(c)).filter(|w| !w.is_empty()).collect();
-    for (i, w) in words.iter().enumerate() {
-        let kind = match *w {
-            "class" => "class",
-            "interface" => "interface",
-            "enum" => "enum",
-            "record" => "record",
-            _ => continue,
-        };
-        let name = words.get(i + 1)?.to_string();
-        return Some((kind, name));
+    // Only scan tokens before the first top-level `(`, skipping `<...>` and
+    // string literals, so method parameter annotations like
+    // `@Validated(DutyEntity.Add.class)` or `.class` literals are never
+    // mistaken for a nested type declaration (while `record Foo(...)` still matches).
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut angle = 0i32;
+    let mut prev_sig: Option<char> = None;
+    let mut pending_kind: Option<&'static str> = None;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let q = c;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_sig = Some(q);
+            continue;
+        }
+        if c == '<' {
+            angle += 1;
+            i += 1;
+            continue;
+        }
+        if c == '>' {
+            if angle > 0 {
+                angle -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if angle > 0 {
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            break;
+        }
+        if is_ident(c) {
+            let start = i;
+            let before = prev_sig;
+            while i < chars.len() && is_ident(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            prev_sig = chars[i - 1..i].iter().next().copied();
+            if let Some(kind) = pending_kind {
+                return Some((kind, word));
+            }
+            if before != Some('.') && before != Some('@') {
+                pending_kind = match word.as_str() {
+                    "class" => Some("class"),
+                    "interface" => Some("interface"),
+                    "enum" => Some("enum"),
+                    "record" => Some("record"),
+                    _ => None,
+                };
+            }
+            continue;
+        }
+        if !c.is_whitespace() {
+            prev_sig = Some(c);
+            pending_kind = None;
+        }
+        i += 1;
     }
     None
 }
@@ -1274,5 +1338,67 @@ public class UserController {
         let m = &file.classes[0].methods[0];
         assert_eq!(m.anns[0].name, "PostMapping");
         assert!(m.anns[0].args.contains("consumes"));
+    }
+
+    #[test]
+    fn methods_with_class_literals_in_param_annotations_are_not_classes() {
+        let src = r#"
+@RestController
+@RequestMapping("/duty")
+public class DutyController {
+    @PostMapping("/add")
+    public R<DutyEntity> addDuty(@Validated(DutyEntity.Add.class) @RequestBody DutyEntity input) {
+        return null;
+    }
+
+    @PostMapping("/edit")
+    public R<DutyEntity> editDuty(@Validated({Default.class, DutyEntity.Edit.class}) @RequestBody DutyEntity input) {
+        if (input == null) {
+            throw new RuntimeException("bad");
+        }
+        return null;
+    }
+}
+"#;
+        let file = parse_file(src);
+        assert_eq!(file.classes.len(), 1);
+        let cls = &file.classes[0];
+        assert_eq!(cls.name, "DutyController");
+        assert_eq!(cls.methods.len(), 2);
+        assert_eq!(cls.methods[0].name, "addDuty");
+        assert_eq!(cls.methods[0].params.len(), 1);
+        assert_eq!(cls.methods[0].params[0].ty, "DutyEntity");
+        assert_eq!(cls.methods[0].params[0].name, "input");
+        assert!(cls.methods[0].params[0].anns.iter().any(|a| a.name == "RequestBody"));
+        assert_eq!(cls.methods[1].name, "editDuty");
+        assert_eq!(cls.methods[1].params.len(), 1);
+        assert_eq!(cls.methods[1].params[0].ty, "DutyEntity");
+        assert_eq!(cls.methods[1].params[0].name, "input");
+        assert!(cls.methods[1].params[0].anns.iter().any(|a| a.name == "RequestBody"));
+    }
+
+    #[test]
+    fn type_decl_handles_types_records_and_excludes_annotations() {
+        assert_eq!(
+            type_decl("public class Foo extends Bar"),
+            Some(("class", "Foo".to_string()))
+        );
+        assert_eq!(
+            type_decl("public record UserDto(String name)"),
+            Some(("record", "UserDto".to_string()))
+        );
+        assert_eq!(
+            type_decl("public sealed interface Shape permits Circle"),
+            Some(("interface", "Shape".to_string()))
+        );
+        assert_eq!(type_decl("public @interface MyAnn"), None);
+        assert_eq!(
+            type_decl("public R<Foo> save(@Validated(Foo.Add.class) @RequestBody Foo in)"),
+            None
+        );
+        assert_eq!(
+            type_decl("public R<Foo> edit(@Validated({Default.class, Foo.Edit.class}) @RequestBody Foo in)"),
+            None
+        );
     }
 }
