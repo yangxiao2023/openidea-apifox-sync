@@ -794,6 +794,88 @@ pub fn rule_modules(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Strictly parses a `--delete` target: requires explicit `"METHOD /path"`.
+pub fn parse_delete_target(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "无效的 --delete 目标「{raw}」；必须显式指定 \"METHOD /path\"（例如 \"POST /home/old\"）"
+        ));
+    }
+    let verb = parts[0].to_ascii_uppercase();
+    if !HTTP_VERBS.contains(&verb.as_str()) || !parts[1].starts_with('/') {
+        return Err(format!(
+            "无效的 --delete 目标「{raw}」；HTTP 方法或路径不合法（示例：\"POST /home/old\"）"
+        ));
+    }
+    Ok((verb, normalize_api_path(parts[1])))
+}
+
+/// Matches remote Apifox endpoints by exact HTTP method and normalized path
+/// (filtering by `module_id` when the binding targets a specific module).
+pub fn match_remote_endpoints<'a>(
+    remote: &'a [apifox::RemoteEndpoint],
+    method: &str,
+    path: &str,
+    module_id: Option<u64>,
+) -> Vec<&'a apifox::RemoteEndpoint> {
+    let target_path = normalize_api_path(path);
+    remote
+        .iter()
+        .filter(|e| {
+            if let Some(mid) = module_id {
+                if e.module_id != Some(mid) {
+                    return false;
+                }
+            }
+            e.method.eq_ignore_ascii_case(method) && normalize_api_path(&e.path) == target_path
+        })
+        .collect()
+}
+
+/// Selects a single target binding for `--delete` when `--project` is not given.
+pub fn resolve_delete_binding(
+    bindings: &[Binding],
+    code_module: Option<&str>,
+) -> Result<Binding, String> {
+    if bindings.is_empty() {
+        return Err("未找到 Apifox 绑定配置（请先在 OpenIDEA 绑定模块、配置 .apifox-sync.json 或传 --project）".into());
+    }
+    if let Some(cm) = code_module {
+        let cm = cm.trim().trim_end_matches('/');
+        if let Some(b) = bindings.iter().find(|b| {
+            (!b.path.is_empty() && b.path.trim_end_matches('/') == cm)
+                || (!b.name.is_empty() && b.name == cm)
+                || rule_modules(&b.rule_module).iter().any(|m| m == cm)
+        }) {
+            return Ok(b.clone());
+        }
+        let avail: Vec<String> = bindings.iter().map(Binding::display).collect();
+        return Err(format!(
+            "未找到模块「{cm}」对应的绑定；当前已绑定：{}",
+            avail.join("、")
+        ));
+    }
+    let first = &bindings[0];
+    let same_target = bindings.iter().all(|b| {
+        b.project_id == first.project_id
+            && b.branch_id == first.branch_id
+            && b.module_id == first.module_id
+    });
+    if same_target {
+        return Ok(first.clone());
+    }
+    let avail: Vec<String> = bindings
+        .iter()
+        .map(|b| format!("{} -> 项目 {}", b.display(), b.project_id))
+        .collect();
+    Err(format!(
+        "当前项目绑定了多个不同的 Apifox 目标，请传 --code-module 或 --project 指定删除目标：{}",
+        avail.join("；")
+    ))
+}
+
 /// Groups endpoint indices by matched binding index; returns `(batches, unbound)`.
 pub fn plan_batches(
     bindings: &[Binding],
@@ -1510,5 +1592,71 @@ updateFolder = false
         assert!(is_doc_source("smart-system/src/main/java/A.java"));
         assert!(!is_doc_source("smart-system/src/test/java/ATest.java"));
         assert!(!is_doc_source("target/generated-sources/A.java"));
+    }
+
+    #[test]
+    fn parses_delete_target_strictly() {
+        assert_eq!(
+            parse_delete_target("post /pai/duty/old/").unwrap(),
+            ("POST".into(), "/pai/duty/old".into())
+        );
+        assert!(parse_delete_target("/pai/duty/old").is_err());
+        assert!(parse_delete_target("DutyController#old").is_err());
+        assert!(parse_delete_target("FOO /pai/duty/old").is_err());
+    }
+
+    #[test]
+    fn matches_remote_endpoints_with_module_filter() {
+        let remote = vec![
+            apifox::RemoteEndpoint {
+                id: 1,
+                name: "a".into(),
+                method: "post".into(),
+                path: "/home/old/".into(),
+                status: "developing".into(),
+                folder_id: 10,
+                module_id: Some(100),
+            },
+            apifox::RemoteEndpoint {
+                id: 2,
+                name: "b".into(),
+                method: "POST".into(),
+                path: "/home/old".into(),
+                status: "developing".into(),
+                folder_id: 20,
+                module_id: Some(200),
+            },
+        ];
+        assert_eq!(match_remote_endpoints(&remote, "POST", "/home/old", None).len(), 2);
+        let filtered = match_remote_endpoints(&remote, "POST", "/home/old", Some(100));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 1);
+    }
+
+    #[test]
+    fn resolves_delete_binding_safely() {
+        let b1 = Binding {
+            name: "smart-system".into(),
+            path: "smart-system".into(),
+            project_id: "9175119".into(),
+            ..Binding::default()
+        };
+        let b2 = Binding {
+            name: "smart-new-pai".into(),
+            path: "smart-new-pai".into(),
+            project_id: "9175120".into(),
+            ..Binding::default()
+        };
+        assert_eq!(
+            resolve_delete_binding(&[b1.clone()], None).unwrap().project_id,
+            "9175119"
+        );
+        assert!(resolve_delete_binding(&[b1.clone(), b2.clone()], None).is_err());
+        assert_eq!(
+            resolve_delete_binding(&[b1, b2], Some("smart-new-pai"))
+                .unwrap()
+                .project_id,
+            "9175120"
+        );
     }
 }

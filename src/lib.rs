@@ -279,6 +279,8 @@ struct UploadJob {
     files: Vec<String>,
     /// [`endpoint_key`]s to send from those files.
     keys: HashSet<String>,
+    /// [`endpoint_location`]s used when rules changed after the preview scan.
+    locations: HashSet<String>,
 }
 
 /// An upload in progress, a [`UploadJob`] per timer call.
@@ -291,6 +293,8 @@ struct Upload {
     book: RuleBook,
     contexts: Vec<(String, String)>,
     timeout_ms: Option<u32>,
+    /// True when rules changed on disk and >80 files were picked (skip in-place rescan).
+    match_by_location: bool,
     total: usize,
     /// Endpoints of the batches sent so far.
     sent: usize,
@@ -448,6 +452,35 @@ fn endpoint_key(ep: &Endpoint) -> String {
     format!("{}#{}#{}#{}", ep.source, ep.line, ep.method, ep.path)
 }
 
+/// Path-independent key used when rule changes altered `class.prefix.path` / `context-path`.
+fn endpoint_location(ep: &Endpoint) -> String {
+    format!("{}#{}#{}", ep.source, ep.line, ep.method)
+}
+
+fn timeout_from_book(book: &RuleBook) -> Option<u32> {
+    book.for_path("")
+        .simple("http.timeOut")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .map(|secs| secs.saturating_mul(1000))
+}
+
+/// Reloads `.apifox-helper.properties` / `context-path` / `http.timeOut` from disk.
+/// Returns `true` when any rule or context-path changed compared to `scan`.
+fn reload_scan_rules(scan: &mut Scan, project: &Project) -> bool {
+    let book = rule_book(project, &scan.root, &[]);
+    let contexts = context_paths(project, &scan.root);
+    let timeout_ms = timeout_from_book(&book);
+    let changed = book != scan.book || contexts != scan.contexts || timeout_ms != scan.timeout_ms;
+    if changed {
+        scan.rules = book.summary();
+        scan.book = book;
+        scan.contexts = contexts;
+        scan.timeout_ms = timeout_ms;
+    }
+    changed
+}
+
 fn join_root(root: &str, rel: &str) -> String {
     format!("{}/{}", root.trim_end_matches(['/', '\\']), rel)
 }
@@ -472,12 +505,7 @@ impl Main {
         self.version += 1;
         let files = controller_files(project, &root);
         let book = rule_book(project, &root, &[]);
-        let timeout_ms = book
-            .for_path("")
-            .simple("http.timeOut")
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|v| *v > 0)
-            .map(|secs| secs.saturating_mul(1000));
+        let timeout_ms = timeout_from_book(&book);
         self.scan = Some(Scan {
             root: root.clone(),
             endpoints: Vec::new(),
@@ -704,6 +732,7 @@ impl Main {
     /// panel its endpoints.
     fn refresh_file(&mut self, project: &Project, rel: &str) {
         let Some(scan) = self.scan.as_mut() else { return };
+        let _ = reload_scan_rules(scan, project);
         let mut texts = HashMap::new();
         if let Ok(text) = project.read_file(&join_root(&scan.root, rel)) {
             texts.insert(rel.to_string(), text);
@@ -863,10 +892,62 @@ impl Main {
         if self.upload.is_some() {
             return Err("上一次上传还没完成，请稍候（进度见「接口预览」底部）".into());
         }
+        let mut picks: Vec<usize> = picks.to_vec();
+        let mut match_by_location = false;
+        let mut refreshed_panel = false;
+        let root = {
+            let scan = self.scan.as_mut().ok_or("接口尚未扫描")?;
+            let rules_changed = reload_scan_rules(scan, project);
+            if rules_changed {
+                let mut picked_files: Vec<String> = Vec::new();
+                let mut wanted_locs: HashSet<String> = HashSet::new();
+                for &i in &picks {
+                    if let Some(ep) = scan.endpoints.get(i) {
+                        if !picked_files.contains(&ep.source) {
+                            picked_files.push(ep.source.clone());
+                        }
+                        wanted_locs.insert(endpoint_location(ep));
+                    }
+                }
+                if picked_files.len() <= UPLOAD_CHUNK_FILES {
+                    let mut texts = HashMap::new();
+                    for rel in &picked_files {
+                        if let Ok(text) = project.read_file(&join_root(&scan.root, rel)) {
+                            texts.insert(rel.clone(), text);
+                        }
+                    }
+                    let gone: HashSet<String> = picked_files.iter().cloned().collect();
+                    scan.forget(&gone);
+                    let found = if texts.is_empty() {
+                        Vec::new()
+                    } else {
+                        light_scan(&picked_files, &texts, &scan.book)
+                    };
+                    scan.add(found);
+                    let new_picks: Vec<usize> = scan
+                        .endpoints
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ep)| wanted_locs.contains(&endpoint_location(ep)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    picks = new_picks;
+                    refreshed_panel = true;
+                } else {
+                    match_by_location = true;
+                }
+            }
+            scan.root.clone()
+        };
+        if refreshed_panel {
+            self.push_data();
+            if picks.is_empty() {
+                return Err("规则变更后未找到选中的接口，已刷新接口预览，请重新选择".into());
+            }
+        }
         let scan = self.scan.as_ref().ok_or("接口尚未扫描")?;
-        let root = scan.root.clone();
         let bindings = load_bindings(project, &root);
-        let (plan, unbound) = self.plan(&bindings, picks);
+        let (plan, unbound) = self.plan(&bindings, &picks);
         if plan.is_empty() {
             return self.ask_binding(unbound.first().cloned());
         }
@@ -875,12 +956,14 @@ impl Main {
         for (b, idx) in plan {
             let mut files: Vec<String> = Vec::new();
             let mut keys: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut locs: HashMap<String, HashSet<String>> = HashMap::new();
             for i in idx {
                 let ep = &scan.endpoints[i];
                 if !files.contains(&ep.source) {
                     files.push(ep.source.clone());
                 }
                 keys.entry(ep.source.clone()).or_default().insert(endpoint_key(ep));
+                locs.entry(ep.source.clone()).or_default().insert(endpoint_location(ep));
                 total += 1;
             }
             let mut binding = bindings[b].clone();
@@ -890,6 +973,7 @@ impl Main {
                     binding: binding.clone(),
                     files: chunk.to_vec(),
                     keys: chunk.iter().flat_map(|f| keys.get(f).cloned().unwrap_or_default()).collect(),
+                    locations: chunk.iter().flat_map(|f| locs.get(f).cloned().unwrap_or_default()).collect(),
                 });
             }
         }
@@ -918,6 +1002,7 @@ impl Main {
             book: scan.book.clone(),
             contexts: scan.contexts.clone(),
             timeout_ms: scan.timeout_ms,
+            match_by_location,
             total,
             sent: 0,
             created: 0,
@@ -990,7 +1075,13 @@ impl Main {
                     .endpoints
                     .iter()
                     .enumerate()
-                    .filter(|(_, ep)| job.keys.contains(&endpoint_key(ep)))
+                    .filter(|(_, ep)| {
+                        if up.match_by_location {
+                            job.locations.contains(&endpoint_location(ep))
+                        } else {
+                            job.keys.contains(&endpoint_key(ep))
+                        }
+                    })
                     .map(|(i, _)| i)
                     .collect();
                 let mut doc = select_endpoints(&doc, &keep);

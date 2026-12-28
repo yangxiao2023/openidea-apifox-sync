@@ -30,6 +30,7 @@ struct CliArgs {
     server: Option<String>,
     classes: Vec<String>,
     apis: Vec<String>,
+    deletes: Vec<String>,
     dry_run: bool,
     sync: bool,
     format_json: bool,
@@ -51,6 +52,29 @@ fn main() -> ExitCode {
     }
 
     let sync_mode = !args.classes.is_empty() || !args.apis.is_empty();
+    let delete_mode = !args.deletes.is_empty();
+    if sync_mode && delete_mode {
+        emit_error(
+            "--delete 不能与 --class/--api 同时使用，请分开执行",
+            args.format_json,
+        );
+        return ExitCode::from(2);
+    }
+    if delete_mode {
+        return match run_delete_mode(&args) {
+            Ok(ok) => {
+                if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(msg) => {
+                emit_error(&msg, args.format_json);
+                ExitCode::FAILURE
+            }
+        };
+    }
     if sync_mode {
         return match run_sync_mode(&args) {
             Ok(ok) => {
@@ -112,6 +136,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, (Strin
             "--server" => args.server = Some(next_val("--server", &mut it)?),
             "--class" => args.classes.push(next_val("--class", &mut it)?),
             "--api" => args.apis.push(next_val("--api", &mut it)?),
+            "--delete" => args.deletes.push(next_val("--delete", &mut it)?),
             "--dry-run" => args.dry_run = true,
             "--sync" => args.sync = true,
             "--modules" => args.list_modules = true,
@@ -155,6 +180,7 @@ fn print_usage() {
      apifox-gen --api \"POST /path\" [--api ...] [--dry-run] [--format json]
      apifox-gen --api \"ClassName#method\" [--dry-run] [--format json]
      apifox-gen --class <ClassName> --api <method> [--dry-run] [--format json]
+     apifox-gen --delete \"METHOD /path\" [--delete ...] [--dry-run] [--format json]
      可选参数: [--root <目录>] [--code-module <模块>] [--server <URL>]
                [--project <ID>] [--branch <ID>] [--module <ID>]
                [--json <输出路径>] [--yaml <输出路径>] [--sync]
@@ -434,7 +460,7 @@ fn run_sync_mode(args: &CliArgs) -> Result<bool, String> {
         }
 
         let tok = token.as_deref().unwrap_or_default();
-        let send_res = curl_post(&url, &req.headers, &req.body, tok, timeout_ms)
+        let send_res = curl_request("POST", &url, &req.headers, Some(&req.body), tok, timeout_ms)
             .and_then(|(status, raw)| {
                 apifox::parse_response(status, &raw).map(|out| (out, raw))
             });
@@ -591,6 +617,227 @@ fn run_sync_mode(args: &CliArgs) -> Result<bool, String> {
     Ok(all_ok)
 }
 
+fn run_delete_mode(args: &CliArgs) -> Result<bool, String> {
+    let targets: Vec<(String, String)> = args
+        .deletes
+        .iter()
+        .map(|raw| sync_cli::parse_delete_target(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let start_dir = args
+        .root
+        .as_deref()
+        .or(args.dir.as_deref())
+        .unwrap_or(".");
+    let mut cfg: ProjectConfig =
+        sync_cli::load_project_config(Path::new(start_dir), sync_cli::openidea_data_dir().as_deref());
+    if let Some(server) = &args.server {
+        let s = server.trim().trim_end_matches('/').to_string();
+        if !s.starts_with("http://") && !s.starts_with("https://") {
+            return Err("服务器地址必须以 http:// 或 https:// 开头".into());
+        }
+        cfg.server = s;
+    }
+
+    let (target_binding, config_source) = if let Some(pid) = &args.project {
+        let pid = pid.trim();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("--project 必须是数字项目 ID：{pid}"));
+        }
+        let mut b = Binding {
+            name: "cli".into(),
+            project_id: pid.to_string(),
+            branch_id: args.branch,
+            module_id: args.module,
+            ..Binding::default()
+        };
+        b.apply_common(&cfg.common);
+        (b, "cli".to_string())
+    } else {
+        (
+            sync_cli::resolve_delete_binding(&cfg.bindings, args.code_module.as_deref())?,
+            cfg.source.clone(),
+        )
+    };
+
+    let book = load_rule_book(&cfg.root);
+    let timeout_ms = sync_cli::http_timeout_ms(&book);
+    let token = read_apifox_token()?;
+    let remote = fetch_all_remote_endpoints(
+        &cfg.server,
+        &target_binding.project_id,
+        target_binding.branch_id,
+        &token,
+        timeout_ms,
+    )?;
+
+    let mut results: Vec<Value> = Vec::new();
+    let mut all_ok = true;
+    let mut deleted_count = 0u64;
+
+    for (method, path) in &targets {
+        let matches = sync_cli::match_remote_endpoints(&remote, method, path, target_binding.module_id);
+        match matches.len() {
+            0 => {
+                all_ok = false;
+                results.push(json!({
+                    "ok": false,
+                    "method": method,
+                    "path": path,
+                    "error": format!("远端未找到匹配接口：{method} {path}"),
+                }));
+            }
+            1 => {
+                let ep = matches[0];
+                if args.dry_run {
+                    results.push(json!({
+                        "ok": true,
+                        "wouldDelete": true,
+                        "id": ep.id,
+                        "name": ep.name,
+                        "method": ep.method,
+                        "path": ep.path,
+                        "status": ep.status,
+                        "folderId": ep.folder_id,
+                        "moduleId": ep.module_id,
+                    }));
+                    continue;
+                }
+                let req = apifox::delete_endpoint_request(
+                    &target_binding.project_id,
+                    ep.id,
+                    target_binding.branch_id,
+                );
+                let url = sync_cli::rewrite_server(&req.url, &cfg.server);
+                match curl_request(req.method, &url, &req.headers, None, &token, timeout_ms)
+                    .and_then(|(status, raw)| apifox::parse_delete_response(status, &raw))
+                {
+                    Ok(()) => {
+                        deleted_count += 1;
+                        results.push(json!({
+                            "ok": true,
+                            "deleted": true,
+                            "id": ep.id,
+                            "name": ep.name,
+                            "method": ep.method,
+                            "path": ep.path,
+                            "folderId": ep.folder_id,
+                            "moduleId": ep.module_id,
+                        }));
+                    }
+                    Err(err) => {
+                        all_ok = false;
+                        results.push(json!({
+                            "ok": false,
+                            "id": ep.id,
+                            "method": ep.method,
+                            "path": ep.path,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+            _ => {
+                all_ok = false;
+                let candidates: Vec<String> = matches
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "id={} {} {} ({}, folderId={}, moduleId={:?})",
+                            e.id, e.method, e.path, e.name, e.folder_id, e.module_id
+                        )
+                    })
+                    .collect();
+                results.push(json!({
+                    "ok": false,
+                    "method": method,
+                    "path": path,
+                    "error": format!("远端匹配到多个接口，已停止删除：{}", candidates.join("；")),
+                }));
+            }
+        }
+    }
+
+    if args.format_json {
+        let payload = json!({
+            "ok": all_ok,
+            "mode": "delete",
+            "dryRun": args.dry_run,
+            "root": cfg.root.to_string_lossy(),
+            "server": cfg.server,
+            "configSource": config_source,
+            "target": target_binding.to_target_json(),
+            "remoteScanned": remote.len(),
+            "deletedCount": deleted_count,
+            "results": results,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("JSON value is serialisable")
+        );
+    } else {
+        let prefix = if args.dry_run { "删除预览（dry-run）" } else { "删除完成" };
+        println!(
+            "{prefix}：项目 {} ({}) / {} / {}（配置来源：{config_source}，远端共 {} 个接口）",
+            target_binding.project_id,
+            target_binding.project_name,
+            target_binding.branch_label(),
+            target_binding.module_label(),
+            remote.len()
+        );
+        for item in &results {
+            if item["ok"].as_bool() == Some(true) {
+                let action = if args.dry_run { "将删除" } else { "已删除" };
+                println!(
+                    "  {action} id={} {:<7} {:<40} {}",
+                    item["id"],
+                    item["method"].as_str().unwrap_or(""),
+                    item["path"].as_str().unwrap_or(""),
+                    item["name"].as_str().unwrap_or(""),
+                );
+            } else {
+                println!("  失败：{}", item["error"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    Ok(all_ok)
+}
+
+fn fetch_all_remote_endpoints(
+    server: &str,
+    project_id: &str,
+    branch_id: Option<u64>,
+    token: &str,
+    timeout_ms: u32,
+) -> Result<Vec<apifox::RemoteEndpoint>, String> {
+    const PER_PAGE: u64 = 100;
+    let mut all: Vec<apifox::RemoteEndpoint> = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut page = 1u64;
+    loop {
+        if !visited.insert(page) {
+            return Err("远端接口列表分页出现循环，已中止".into());
+        }
+        let call = apifox::endpoints_request(project_id, branch_id, page, PER_PAGE);
+        let url = sync_cli::rewrite_server(&call.url, server);
+        let (status, raw) = curl_request(call.method, &url, &call.headers, None, token, timeout_ms)?;
+        let parsed = apifox::parse_endpoints_page(status, &raw)?;
+        let count = parsed.items.len() as u64;
+        all.extend(parsed.items);
+        if parsed.has_meta {
+            match parsed.next_page {
+                Some(next) => page = next,
+                None => break,
+            }
+        } else if count < PER_PAGE {
+            break;
+        } else {
+            page += 1;
+        }
+    }
+    Ok(all)
+}
+
 fn write_export_files(args: &CliArgs, doc: &apifox_core::model::ApiDoc) -> Result<bool, String> {
     if args.out_json.is_none() && args.out_yaml.is_none() {
         return Ok(false);
@@ -718,33 +965,39 @@ impl Drop for TempBodyFile {
     }
 }
 
-fn curl_post(
+fn curl_request(
+    method: &str,
     url: &str,
     headers: &[(String, String)],
-    body: &str,
+    body: Option<&str>,
     token: &str,
     timeout_ms: u32,
 ) -> Result<(u16, String), String> {
     let config = sync_cli::curl_config_text(url, headers, token)?;
-    let tmp = TempBodyFile::create(body)?;
+    let tmp = match body {
+        Some(content) => Some(TempBodyFile::create(content)?),
+        None => None,
+    };
     let timeout_secs = (timeout_ms.max(1_000).saturating_add(999) / 1_000).max(1);
-    let data_arg = format!("@{}", tmp.path.display());
+    let data_arg = tmp.as_ref().map(|t| format!("@{}", t.path.display()));
 
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--request",
-            "POST",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "--write-out",
-            "\n%{http_code}",
-            "--config",
-            "-",
-            "--data-binary",
-            &data_arg,
-        ])
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--request",
+        method,
+        "--max-time",
+        &timeout_secs.to_string(),
+        "--write-out",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ]);
+    if let Some(arg) = &data_arg {
+        cmd.args(["--data-binary", arg]);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

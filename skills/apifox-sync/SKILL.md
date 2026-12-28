@@ -43,7 +43,16 @@ description: 使用本地封装的 openidea-apifox-sync CLI（apifox-gen）按 J
    apifox-gen --api "SysHomeController#getHomeConfig" --format json
    apifox-gen --class SysHomeController --api getHomeConfig --format json
    ```
-4. **指定其他本地仓库或临时目标项目**：
+4. **精确删除远端已移除的接口**（走 `apifox-cli 2.2.12` 同款 `http-apis` 接口，绝不对局部同步开启 `deleteUnmatchedResources`）：
+   ```sh
+   # 先预演（读取远端列表定位 endpointId，不执行 DELETE）
+   apifox-gen --delete "POST /home/old" --dry-run --format json
+   # 确认 ID 唯一无误后执行删除（可重复传多个 --delete）
+   apifox-gen --delete "POST /home/old" --format json
+   # 仓库绑定了多个不同 Apifox 项目时，补 --code-module 或 --project 指定目标
+   apifox-gen --delete "POST /pai/duty/old" --code-module smart-new-pai --dry-run --format json
+   ```
+5. **指定其他本地仓库或临时目标项目**：
    ```sh
    # 指定其他仓库（在子模块目录执行也会自动向上查找项目根绑定）
    apifox-gen --root /path/to/repo --class XxxController --format json
@@ -74,3 +83,6 @@ description: 使用本地封装的 openidea-apifox-sync CLI（apifox-gen）按 J
 - **Apifox 返回全 0 计数**：视为失败（退出码非 0），`warnings` 会附带原始响应片段，检查目标分支、模块或目录配置。
 - **仅导出本地文件**：传 `--json <路径>` 或 `--yaml <路径>` 且未传 `--sync` 时只导出文件不上传；加 `--sync` 可同时导出并上传。
 - **其他未支持的 CLI 覆盖项**：目录 ID、覆盖策略、`naming`、`updateFolder` 当前复用 OpenIDEA `settings.toml` / 绑定配置，暂不通过 CLI 参数单独覆盖。
+- **删除远端接口注意事项**：
+  - `--delete` 严格要求 `"METHOD /path"`，不支持模糊匹配，也不能与 `--class`/`--api` 同次混用；远端命中 0 条或多条都会报错中止，防止误删。
+  - 实测 macOS 上 OpenIDEA 写入的钥匙串项带访问控制（ACL），外部进程调 `security find-generic-password -w` 可能弹窗等待或失败；遇阻时可在钥匙串弹窗选「始终允许」，或在调用时临时通过环境变量 `APIFOX_TOKEN` 传入令牌。

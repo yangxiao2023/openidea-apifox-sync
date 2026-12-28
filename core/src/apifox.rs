@@ -153,6 +153,91 @@ fn internal_headers(project_id: Option<&str>, branch_id: Option<u64>) -> Vec<(St
     v
 }
 
+/// One remote HTTP API returned by `GET /api/v1/projects/{id}/http-apis`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEndpoint {
+    pub id: u64,
+    pub name: String,
+    pub method: String,
+    pub path: String,
+    pub status: String,
+    pub folder_id: u64,
+    pub module_id: Option<u64>,
+}
+
+/// One page of remote HTTP APIs from `http-apis`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointPage {
+    pub items: Vec<RemoteEndpoint>,
+    pub next_page: Option<u64>,
+    pub has_meta: bool,
+}
+
+/// `GET /api/v1/projects/{id}/http-apis?page=&perPage=` (matches `apifox-cli` 2.2.12).
+pub fn endpoints_request(
+    project_id: &str,
+    branch_id: Option<u64>,
+    page: u64,
+    per_page: u64,
+) -> ApiCall {
+    ApiCall {
+        method: "GET",
+        url: format!("{API_BASE}/api/v1/projects/{project_id}/http-apis?page={page}&perPage={per_page}"),
+        headers: internal_headers(Some(project_id), branch_id),
+        body: None,
+    }
+}
+
+/// `DELETE /api/v1/projects/{id}/http-apis/{httpApiId}` (matches `apifox-cli` 2.2.12).
+pub fn delete_endpoint_request(
+    project_id: &str,
+    endpoint_id: u64,
+    branch_id: Option<u64>,
+) -> ApiCall {
+    ApiCall {
+        method: "DELETE",
+        url: format!("{API_BASE}/api/v1/projects/{project_id}/http-apis/{endpoint_id}"),
+        headers: internal_headers(Some(project_id), branch_id),
+        body: None,
+    }
+}
+
+pub fn parse_endpoints_page(status: u16, text: &str) -> Result<EndpointPage, String> {
+    let value = checked(status, text)?;
+    let mut out = Vec::new();
+    for item in items(&value) {
+        let Some(id) = number(item.get("id")) else { continue };
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let method = item.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        let path = item.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+        let status = item.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+        let folder_id = number(item.get("folderId")).unwrap_or(0);
+        let module_id = number(item.get("moduleId")).filter(|m| *m != 0);
+        out.push(RemoteEndpoint {
+            id,
+            name,
+            method,
+            path,
+            status,
+            folder_id,
+            module_id,
+        });
+    }
+    let meta = value.get("meta").filter(|v| v.is_object());
+    let has_meta = meta.is_some();
+    let next_page = meta.and_then(|m| number(m.get("nextPage")));
+    Ok(EndpointPage {
+        items: out,
+        next_page,
+        has_meta,
+    })
+}
+
+pub fn parse_delete_response(status: u16, text: &str) -> Result<(), String> {
+    checked(status, text)?;
+    Ok(())
+}
+
 /// `GET /api/v1/projects/{id}/sprint-branches` (the CLI's `branch list`).
 pub fn branches_request(project_id: &str) -> ApiCall {
     ApiCall {
@@ -618,5 +703,66 @@ mod tests {
         let err = parse_response(401, r#"{"message":"token invalid"}"#).unwrap_err();
         assert!(err.contains("401"));
         assert!(err.contains("token invalid"));
+    }
+
+    #[test]
+    fn builds_endpoint_list_and_delete_requests() {
+        let list = endpoints_request("42", Some(7), 2, 100);
+        assert_eq!(list.method, "GET");
+        assert_eq!(
+            list.url,
+            "https://api.apifox.com/api/v1/projects/42/http-apis?page=2&perPage=100"
+        );
+        assert!(list.headers.iter().any(|(k, v)| k == "X-Apifox-Cli-Version" && v == CLIENT_VERSION));
+        assert!(list.headers.iter().any(|(k, v)| k == "X-Project-Id" && v == "42"));
+        assert!(list.headers.iter().any(|(k, v)| k == "X-Branch-Id" && v == "7"));
+
+        let del = delete_endpoint_request("42", 999, Some(7));
+        assert_eq!(del.method, "DELETE");
+        assert_eq!(
+            del.url,
+            "https://api.apifox.com/api/v1/projects/42/http-apis/999"
+        );
+        assert!(del.body.is_none());
+        assert!(del.headers.iter().any(|(k, v)| k == "X-Branch-Id" && v == "7"));
+    }
+
+    #[test]
+    fn parses_endpoints_page_with_and_without_meta() {
+        let text = r#"{"success":true,"data":[
+            {"id":"101","name":"查询首页","method":"get","path":"/home/config","status":"developing","folderId":12,"moduleId":88}
+        ],"meta":{"total":2,"nextPage":2}}"#;
+        let page = parse_endpoints_page(200, text).unwrap();
+        assert!(page.has_meta);
+        assert_eq!(page.next_page, Some(2));
+        assert_eq!(
+            page.items,
+            vec![RemoteEndpoint {
+                id: 101,
+                name: "查询首页".into(),
+                method: "get".into(),
+                path: "/home/config".into(),
+                status: "developing".into(),
+                folder_id: 12,
+                module_id: Some(88),
+            }]
+        );
+
+        let last = r#"{"success":true,"data":[],"meta":{"total":1,"nextPage":null}}"#;
+        let last_page = parse_endpoints_page(200, last).unwrap();
+        assert!(last_page.has_meta);
+        assert_eq!(last_page.next_page, None);
+
+        let no_meta = r#"{"success":true,"data":[{"id":5,"name":"x","method":"post","path":"/x"}]}"#;
+        let no_meta_page = parse_endpoints_page(200, no_meta).unwrap();
+        assert!(!no_meta_page.has_meta);
+        assert_eq!(no_meta_page.items[0].module_id, None);
+    }
+
+    #[test]
+    fn parses_delete_response_success_and_error() {
+        assert!(parse_delete_response(200, r#"{"success":true,"data":null}"#).is_ok());
+        assert!(parse_delete_response(200, r#"{"success":false,"errorMessage":"not found"}"#).is_err());
+        assert!(parse_delete_response(404, r#"{"message":"missing"}"#).is_err());
     }
 }

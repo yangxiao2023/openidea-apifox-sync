@@ -21,7 +21,7 @@ pub struct Rule {
 
 /// The rules that apply to one source file: its own module's config first,
 /// then the configs of the parent directories up to the project root.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rules {
     pub rules: Vec<Rule>,
     pub vars: HashMap<String, String>,
@@ -715,7 +715,7 @@ fn strip_yaml_comment(v: &str) -> &str {
 }
 
 /// Every config file of the project, by directory.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuleBook {
     /// `(directory, rules)`; `""` is the project root.
     pub configs: Vec<(String, Rules)>,
