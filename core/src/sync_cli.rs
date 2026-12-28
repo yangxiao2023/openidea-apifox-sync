@@ -326,6 +326,10 @@ pub fn openidea_data_dir() -> Option<PathBuf> {
             .map(|h| PathBuf::from(h).join(".local/share/ai.l0ng.openidea"))
             .filter(|p| p.is_dir())
     }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+    {
+        None
+    }
 }
 
 /// Parses one OpenIDEA plugin storage file: 2-byte little-endian key length +
